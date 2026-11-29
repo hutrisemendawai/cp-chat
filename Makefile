@@ -156,11 +156,9 @@ mobile-run: ## Run the Android app on a connected device/emulator
 
 .PHONY: mobile-apk
 mobile-apk: ## Build an installable APK for a LAN device (MODE=debug|release, default debug)
-	@test -n "$(API_BASE_URL)" || (echo "usage: make mobile-apk API_BASE_URL=http://<host-ip>:8080 WS_BASE_URL=ws://<host-ip>:8081 [MODE=release]" && exit 1)
-	@test -n "$(WS_BASE_URL)" || (echo "usage: make mobile-apk API_BASE_URL=http://<host-ip>:8080 WS_BASE_URL=ws://<host-ip>:8081 [MODE=release]" && exit 1)
-	cd mobile && flutter build apk --$(or $(MODE),debug) \
-		--dart-define=API_BASE_URL=$(API_BASE_URL) \
-		--dart-define=WS_BASE_URL=$(WS_BASE_URL)
+	$(if $(API_BASE_URL),,$(error usage: make mobile-apk API_BASE_URL=http://<host-ip>:8080 WS_BASE_URL=ws://<host-ip>:8081 [MODE=release]))
+	$(if $(WS_BASE_URL),,$(error usage: make mobile-apk API_BASE_URL=http://<host-ip>:8080 WS_BASE_URL=ws://<host-ip>:8081 [MODE=release]))
+	cd mobile && flutter build apk --$(or $(MODE),debug) --dart-define=API_BASE_URL=$(API_BASE_URL) --dart-define=WS_BASE_URL=$(WS_BASE_URL)
 
 .PHONY: verify
 verify: migrations-check backend-typecheck backend-build backend-test mobile-analyze mobile-test ## Run the full Phase 6 verification suite
