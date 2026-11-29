@@ -42,9 +42,8 @@ backend-rebuild: ## Rebuild the api + gateway images from the current source
 	$(COMPOSE) build api gateway
 
 .PHONY: backend-restart
-backend-restart: ## Rebuild and restart the api + gateway containers
-	$(COMPOSE) build api gateway
-	$(COMPOSE) up -d api gateway
+backend-restart: ## Rebuild, migrate, and restart all backend containers
+	./scripts/restart-backend.sh
 
 .PHONY: api-logs
 api-logs: ## Tail only the api container logs
