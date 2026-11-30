@@ -79,6 +79,7 @@ export type TerminalCallOutcome = {
   call: CallSummary;
   transitioned: boolean;
   memberIds: string[];
+  wasActive?: boolean;
 };
 
 const CALL_COLUMNS = `id, conversation_id, room_name, type, media_type, initiated_by,
@@ -140,15 +141,26 @@ export class CallRepository {
       }
 
       // Reap any expired 1:1 ringing call on this conversation before checking for live calls.
-      await client.query(
+      const { rows: expiredRows } = await client.query<{ id: string }>(
         `UPDATE calls
             SET status = 'missed', ended_at = NOW(), end_reason = 'timeout'
           WHERE conversation_id = $1
             AND type = '1on1'
             AND status = 'ringing'
-            AND ring_expires_at <= NOW()`,
+            AND ring_expires_at <= NOW()
+          RETURNING id`,
         [input.conversationId],
       );
+      if (expiredRows.length > 0) {
+        await client.query(
+          `UPDATE call_participants
+              SET state = CASE WHEN state = 'ringing' THEN 'missed' ELSE 'left' END,
+                  left_at = NOW()
+            WHERE call_id = ANY($1::uuid[])
+              AND state IN ('ringing', 'joining', 'joined')`,
+          [expiredRows.map((row) => row.id)],
+        );
+      }
 
       const { rows: liveRows } = await client.query<CallRow>(
         `SELECT ${CALL_COLUMNS}
@@ -434,26 +446,62 @@ export class CallRepository {
       }
 
       const memberIds = await this.memberIdsIn(client, call.conversation_id);
-      if (call.status !== 'ringing') {
-        return { call: await this.toSummary(client, call), transitioned: false, memberIds };
+      if (call.status === 'ringing') {
+        const { rows } = await client.query<CallRow>(
+          `UPDATE calls
+              SET status = 'cancelled', ended_at = NOW(), end_reason = 'cancelled'
+            WHERE id = $1
+            RETURNING ${CALL_COLUMNS}`,
+          [call.id],
+        );
+        await client.query(
+          `UPDATE call_participants
+              SET state = CASE WHEN state = 'ringing' THEN 'missed' ELSE 'left' END,
+                  left_at = NOW()
+            WHERE call_id = $1 AND state IN ('ringing', 'joining', 'joined')`,
+          [call.id],
+        );
+
+        return {
+          call: await this.toSummary(client, rows[0]!),
+          transitioned: true,
+          memberIds,
+          wasActive: false,
+        };
       }
 
-      const { rows } = await client.query<CallRow>(
-        `UPDATE calls
-            SET status = 'cancelled', ended_at = NOW(), end_reason = 'cancelled'
-          WHERE id = $1
-          RETURNING ${CALL_COLUMNS}`,
-        [call.id],
-      );
-      await client.query(
-        `UPDATE call_participants
-            SET state = CASE WHEN state = 'ringing' THEN 'missed' ELSE 'left' END,
-                left_at = NOW()
-          WHERE call_id = $1 AND state IN ('ringing', 'joining', 'joined')`,
-        [call.id],
-      );
+      // Cancel-vs-accept race: if the callee accepted milliseconds before the
+      // caller's cancel reached the server, end the active 1:1 call cleanly
+      // instead of leaving the callee stranded alone in an active room.
+      if (call.type === '1on1' && call.status === 'active') {
+        const { rows } = await client.query<CallRow>(
+          `UPDATE calls
+              SET status = 'ended', ended_at = NOW(), end_reason = 'hangup'
+            WHERE id = $1
+            RETURNING ${CALL_COLUMNS}`,
+          [call.id],
+        );
+        await client.query(
+          `UPDATE call_participants
+              SET state = 'left', left_at = NOW()
+            WHERE call_id = $1 AND state IN ('ringing', 'joining', 'joined')`,
+          [call.id],
+        );
 
-      return { call: await this.toSummary(client, rows[0]!), transitioned: true, memberIds };
+        return {
+          call: await this.toSummary(client, rows[0]!),
+          transitioned: true,
+          memberIds,
+          wasActive: true,
+        };
+      }
+
+      return {
+        call: await this.toSummary(client, call),
+        transitioned: false,
+        memberIds,
+        wasActive: false,
+      };
     });
   }
 
@@ -745,6 +793,7 @@ export class CallRepository {
         WHERE cp.user_id = $1
           AND cp.state IN ('ringing', 'joining', 'joined')
           AND c.status IN ('ringing', 'active')
+          AND NOT (c.type = '1on1' AND c.status = 'ringing' AND c.ring_expires_at <= NOW())
           AND ($2::uuid IS NULL OR c.id <> $2)
         LIMIT 1`,
       [userId, excludeCallId],

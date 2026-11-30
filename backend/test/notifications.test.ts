@@ -9,9 +9,12 @@ import { createContext } from '../src/http/context.js';
 import {
   MAX_FCM_DATA_BYTES,
   NotificationService,
+  buildCallPushMap,
   buildDataOnlyMap,
+  type CallPushPayload,
   type PushPayload,
 } from '../src/lib/fcm.js';
+import type { LiveKitClient } from '../src/lib/livekit.js';
 import { createLogger } from '../src/lib/logger.js';
 import {
   TEST_CONFIG,
@@ -32,6 +35,7 @@ let port: number;
 
 /** Records pushes and lets each test decide which installations FCM reports dead. */
 const pushes: { mode: 'legacy' | 'data_only'; fids: string[]; payload: PushPayload }[] = [];
+const callPushes: { fids: string[]; payload: CallPushPayload }[] = [];
 let staleToReturn: string[] = [];
 const fakeNotifications = {
   enabled: true,
@@ -42,6 +46,10 @@ const fakeNotifications = {
   },
   notifyDataOnly: async (fids: string[], payload: PushPayload) => {
     pushes.push({ mode: 'data_only', fids, payload });
+    return staleToReturn.filter((fid) => fids.includes(fid));
+  },
+  notifyCallEvent: async (fids: string[], payload: CallPushPayload) => {
+    callPushes.push({ fids, payload });
     return staleToReturn.filter((fid) => fids.includes(fid));
   },
 } as unknown as NotificationService;
@@ -73,6 +81,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await truncateAll(harness.db);
   pushes.length = 0;
+  callPushes.length = 0;
   staleToReturn = [];
 });
 
@@ -528,5 +537,53 @@ describe('fcm dispatch', () => {
 
     expect(chunkSizes).toEqual([500, 5]);
     expect(stale).toEqual([]);
+  });
+
+  it('SIG-2 regression: dispatches call_invite FCM push even when callee still has an active Redis conn entry', async () => {
+    const fakeLiveKit: LiveKitClient = {
+      enabled: true,
+      publicUrl: 'wss://livekit.test.local',
+      createRoom: async () => undefined,
+      deleteRoom: async () => undefined,
+      listRooms: async () => [],
+      mintToken: async () => ({ token: 'lk-token', expiresIn: 600 }),
+      verifyWebhook: async () => {
+        throw new Error('unused');
+      },
+    };
+    const callCtx = createContext(TEST_CONFIG, harness.db, harness.redis, undefined, {
+      notifications: fakeNotifications,
+      livekit: fakeLiveKit,
+    });
+
+    try {
+      const alice = await registerUser(harness, 'Alice');
+      const bob = await registerUser(harness, 'Bob');
+      const convId = await createDirect(harness, alice, bob);
+
+      // Register Bob's FCM token AND connect his WebSocket (creating Redis `conn:bob:device`).
+      await seedDevice(bob, bob.deviceId, 'fid-bob-zombie', 2);
+      const bobSocket = await connect(bob);
+
+      await callCtx.callSignaling.startCall({
+        conversationId: convId,
+        callerId: alice.id,
+        deviceId: alice.deviceId,
+        mediaType: 'voice',
+      });
+
+      expect(callPushes).toHaveLength(1);
+      expect(callPushes[0]!.fids).toEqual(['fid-bob-zombie']);
+      expect(callPushes[0]!.payload.type).toBe('call_invite');
+
+      const dataMap = buildCallPushMap(callPushes[0]!.payload);
+      expect(dataMap.push_schema).toBe('2');
+      expect(dataMap.type).toBe('call_invite');
+      expect(dataMap.recipient_user_id).toBe(bob.id);
+
+      bobSocket.close();
+    } finally {
+      await callCtx.broker.close();
+    }
   });
 });

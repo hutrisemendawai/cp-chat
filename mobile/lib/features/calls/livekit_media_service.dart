@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:livekit_client/livekit_client.dart';
 
+import '../../core/logging/app_logger.dart';
 import '../../core/models/call_models.dart';
 
 /// Seam over the LiveKit WebRTC SDK so `CallController` can be thoroughly unit
@@ -31,8 +33,13 @@ abstract class CallMediaEngine {
 /// Owns the LiveKit `Room` lifecycle, media tracks, Simulcast/Dynacast options,
 /// audio output routing, and visible-page remote video subscription gating.
 class LiveKitMediaService implements CallMediaEngine {
+  // ignore: prefer_initializing_formals
+  LiveKitMediaService({AppLogger? logger}) : _logger = logger;
+
+  final AppLogger? _logger;
   Room? _room;
   EventsListener<RoomEvent>? _listener;
+  StreamSubscription<List<MediaDevice>>? _deviceChangeSub;
   CameraPosition _cameraPosition = CameraPosition.front;
   AudioRoute _audioRoute = AudioRoute.earpiece;
   List<AudioRoute> _availableRoutes = const [
@@ -41,6 +48,7 @@ class LiveKitMediaService implements CallMediaEngine {
   ];
   Set<String> _activeSpeakers = const {};
   Set<String>? _subscribedVideoUserIds;
+  bool _connecting = false;
   bool _disposed = false;
 
   CallMediaSnapshot _currentSnapshot = const CallMediaSnapshot();
@@ -97,19 +105,136 @@ class LiveKitMediaService implements CallMediaEngine {
     _listener = room.createListener();
     _wireRoomEvents(_listener!);
 
-    await room.connect(
-      url,
-      token,
-      fastConnectOptions: FastConnectOptions(
-        microphone: const TrackOption(enabled: true),
-        camera: TrackOption(enabled: enableVideo),
-      ),
+    final urlHost = Uri.tryParse(url)?.host ?? 'unknown';
+    _logger?.info(
+      'call',
+      'call.livekit_connecting',
+      meta: {'url_host': urlHost, 'enable_video': enableVideo},
     );
+
+    _connecting = true;
+    try {
+      await room
+          .connect(
+            url,
+            token,
+            connectOptions: const ConnectOptions(
+              autoSubscribe: true,
+              timeouts: Timeouts(
+                connection: Duration(seconds: 12),
+                debounce: Duration(milliseconds: 20),
+                publish: Duration(seconds: 10),
+                subscribe: Duration(seconds: 10),
+                peerConnection: Duration(seconds: 12),
+                iceRestart: Duration(seconds: 10),
+              ),
+            ),
+            fastConnectOptions: FastConnectOptions(
+              microphone: const TrackOption(enabled: true),
+              camera: TrackOption(enabled: enableVideo),
+            ),
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (error) {
+      _connecting = false;
+      await disconnectAndDispose();
+      final mediaError = _classifyConnectError(error);
+      _logger?.error(
+        'call',
+        'call.livekit_connect_failed',
+        meta: {
+          'url_host': urlHost,
+          'reason': mediaError.reason,
+          'error': error.toString(),
+        },
+      );
+      throw mediaError;
+    } finally {
+      _connecting = false;
+    }
+
+    // Verify local microphone publication explicitly in case fast-connect
+    // skipped publishing the audio track on this device.
+    final local = room.localParticipant;
+    if (local != null && !local.isMicrophoneEnabled()) {
+      try {
+        await local.setMicrophoneEnabled(true);
+      } catch (error) {
+        _logger?.warn(
+          'call',
+          'call.mic_publish_retry_failed',
+          meta: {'error': error.toString()},
+        );
+      }
+    }
+
+    _deviceChangeSub?.cancel();
+    _deviceChangeSub = Hardware.instance.onDeviceChange.stream.listen((_) {
+      unawaited(refreshAudioRoutes());
+    });
 
     await refreshAudioRoutes();
     await setAudioRoute(_audioRoute);
     _emitSnapshot();
+
+    _logger?.info(
+      'call',
+      'call.livekit_connected',
+      meta: {
+        'url_host': urlHost,
+        'audio_published': room.localParticipant?.isMicrophoneEnabled() ?? false,
+        'video_published': room.localParticipant?.isCameraEnabled() ?? false,
+        'remote_count': room.remoteParticipants.length,
+      },
+    );
+
     _emitConnection(CallMediaConnectionEvent.connected);
+    if (room.remoteParticipants.isNotEmpty) {
+      _emitConnection(CallMediaConnectionEvent.remoteParticipantJoined);
+    }
+  }
+
+  static CallMediaException _classifyConnectError(Object error) {
+    if (error is CallMediaException) return error;
+    if (error is TimeoutException) {
+      return CallMediaException(
+        'timeout',
+        'Call server unreachable (timeout). Please try again.',
+        cause: error,
+      );
+    }
+    final raw = error.toString().toLowerCase();
+    if (raw.contains('cleartext') || raw.contains('network security')) {
+      return CallMediaException(
+        'cleartext_blocked',
+        'Call server requires a secure connection (WSS).',
+        cause: error,
+      );
+    }
+    if (raw.contains('401') ||
+        raw.contains('unauthorized') ||
+        raw.contains('invalid token')) {
+      return CallMediaException(
+        'unauthorized',
+        'Call session expired. Please try again.',
+        cause: error,
+      );
+    }
+    if (error is SocketException ||
+        raw.contains('socketexception') ||
+        raw.contains('connection refused') ||
+        raw.contains('failed host lookup')) {
+      return CallMediaException(
+        'unreachable',
+        'Could not reach call server. Check your connection and try again.',
+        cause: error,
+      );
+    }
+    return CallMediaException(
+      'connect_failed',
+      'Could not connect to call server. Please try again.',
+      cause: error,
+    );
   }
 
   void _wireRoomEvents(EventsListener<RoomEvent> listener) {
@@ -122,8 +247,11 @@ class LiveKitMediaService implements CallMediaEngine {
         _emitConnection(CallMediaConnectionEvent.reconnected);
         _emitSnapshot();
       })
-      ..on<RoomDisconnectedEvent>((_) {
-        _emitConnection(CallMediaConnectionEvent.disconnected);
+      ..on<RoomDisconnectedEvent>((event) {
+        if (_connecting) return;
+        _emitConnection(
+          CallMediaConnectionEvent.disconnected(reason: event.reason),
+        );
         _emitSnapshot();
       })
       ..on<ParticipantConnectedEvent>((_) {
@@ -221,21 +349,25 @@ class LiveKitMediaService implements CallMediaEngine {
     try {
       switch (route) {
         case AudioRoute.speaker:
-          await AudioManager.instance.setSpeakerOutputPreferred(true);
+          // Force speaker output even when a wired/Bluetooth headset is attached.
+          await AudioManager.instance
+              .setSpeakerOutputPreferred(true, force: true);
         case AudioRoute.earpiece:
-          await AudioManager.instance.setSpeakerOutputPreferred(false);
+          await AudioManager.instance
+              .setSpeakerOutputPreferred(false, force: false);
         case AudioRoute.bluetooth:
-          await AudioManager.instance.setSpeakerOutputPreferred(false);
-          final devices = await Hardware.instance.audioOutputs();
-          for (final device in devices) {
-            if (device.label.toLowerCase().contains('bluetooth') ||
-                device.deviceId.toLowerCase().contains('bluetooth')) {
-              await Hardware.instance.selectAudioOutput(device);
-              break;
-            }
-          }
+          // LiveKit's LKAudioSwitchManager automatically prioritizes Bluetooth
+          // headsets ahead of earpiece when speaker preference is false. Do not
+          // call flutter_webrtc's disabled selectAudioOutput() path.
+          await AudioManager.instance
+              .setSpeakerOutputPreferred(false, force: false);
       }
     } catch (error) {
+      _logger?.warn(
+        'call',
+        'audio_route_failed',
+        meta: {'route': route.name, 'error': error.toString()},
+      );
       debugPrint('LiveKit setAudioRoute($route) failed: $error');
     }
     _emitSnapshot();
@@ -270,12 +402,15 @@ class LiveKitMediaService implements CallMediaEngine {
 
   @override
   Future<void> disconnectAndDispose() async {
+    await _deviceChangeSub?.cancel();
+    _deviceChangeSub = null;
     final listener = _listener;
     _listener = null;
     final room = _room;
     _room = null;
     _activeSpeakers = const {};
     _subscribedVideoUserIds = null;
+    _connecting = false;
 
     if (listener != null) {
       try {

@@ -191,17 +191,34 @@ class LocalNotificationService implements MessageNotificationSink {
         enableLights: true,
       ),
     );
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        callChannelId,
-        callChannelName,
-        description: 'Incoming voice and video calls',
-        importance: Importance.max,
-        playSound: true,
-        enableVibration: true,
-        enableLights: true,
-      ),
-    );
+    // Preserve the ringtone-configured `cpchat_calls` channel created by
+    // `MainActivity.kt` if it already exists. If a headless background push
+    // initializes first on a fresh install, create it with matching ringtone
+    // audio attributes and vibration pattern so it is never degraded.
+    var hasCallChannel = false;
+    try {
+      final existing = await androidPlugin?.getNotificationChannels();
+      hasCallChannel =
+          existing?.any((channel) => channel.id == callChannelId) ?? false;
+    } catch (_) {}
+    if (!hasCallChannel) {
+      await androidPlugin?.createNotificationChannel(
+        AndroidNotificationChannel(
+          callChannelId,
+          callChannelName,
+          description: 'Incoming voice and video calls',
+          importance: Importance.max,
+          playSound: true,
+          sound: const UriAndroidNotificationSound(
+            'content://settings/system/ringtone',
+          ),
+          audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
+          enableVibration: true,
+          vibrationPattern: Int64List.fromList(const [0, 600, 400, 600]),
+          enableLights: true,
+        ),
+      );
+    }
 
     if (checkLaunchDetails) {
       final launch = await _plugin.getNotificationAppLaunchDetails();

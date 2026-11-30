@@ -100,9 +100,24 @@ class ApiClient {
             // whose failure would queue another: an endless loop while the
             // server is unreachable.
             onError: (error, handler) {
-              if (error.requestOptions.extra[kSkipLogging] != true &&
-                  _isTransportError(error)) {
-                _logger?.networkError('dio', error);
+              if (error.requestOptions.extra[kSkipLogging] != true) {
+                if (_isTransportError(error)) {
+                  _logger?.networkError('dio', error);
+                } else if (error.type == DioExceptionType.badResponse &&
+                    (error.response?.statusCode ?? 0) >= 500) {
+                  final status = error.response?.statusCode;
+                  final errorCode = _extractErrorCode(error.response?.data);
+                  _logger?.error(
+                    'dio',
+                    'server error ${status ?? 'unknown'}',
+                    meta: {
+                      'method': error.requestOptions.method,
+                      'path': error.requestOptions.path,
+                      'status_code': ?status,
+                      'error_code': ?errorCode,
+                    },
+                  );
+                }
               }
               handler.next(error);
             },
@@ -357,76 +372,95 @@ class ApiClient {
   Future<CallJoinGrant> startCall(
     String conversationId, {
     required CallMediaType mediaType,
-  }) async {
-    final response = await dio.post<dynamic>(
-      '/api/v1/conversations/$conversationId/calls',
-      data: {'media_type': mediaType.wireValue},
-    );
-    return CallJoinGrant.fromJson(_ok(response));
-  }
+  }) =>
+      _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/conversations/$conversationId/calls',
+          data: {'media_type': mediaType.wireValue},
+        );
+        return CallJoinGrant.fromJson(_ok(response));
+      });
 
-  Future<CallJoinGrant> acceptCall(String callId) async {
-    final response = await dio.post<dynamic>('/api/v1/calls/$callId/accept');
-    return CallJoinGrant.fromJson(_ok(response));
-  }
+  Future<CallJoinGrant> acceptCall(String callId) => _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/accept',
+          data: const <String, dynamic>{},
+        );
+        return CallJoinGrant.fromJson(_ok(response));
+      });
 
-  Future<CallJoinGrant> joinCall(String callId) async {
-    final response = await dio.post<dynamic>('/api/v1/calls/$callId/join');
-    return CallJoinGrant.fromJson(_ok(response));
-  }
+  Future<CallJoinGrant> joinCall(String callId) => _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/join',
+          data: const <String, dynamic>{},
+        );
+        return CallJoinGrant.fromJson(_ok(response));
+      });
 
-  Future<CallTokenRefresh> refreshCallToken(String callId) async {
-    final response = await dio.post<dynamic>('/api/v1/calls/$callId/token');
-    return CallTokenRefresh.fromJson(_ok(response));
-  }
+  Future<CallTokenRefresh> refreshCallToken(String callId) =>
+      _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/token',
+          data: const <String, dynamic>{},
+        );
+        return CallTokenRefresh.fromJson(_ok(response));
+      });
 
-  Future<void> rejectCall(String callId, {String reason = 'declined'}) async {
-    final response = await dio.post<dynamic>(
-      '/api/v1/calls/$callId/reject',
-      data: {'reason': reason},
-    );
-    final status = response.statusCode ?? 0;
-    if (status != 204 && status != 200) {
-      throw ApiException.fromResponse(status, _body(response.data));
-    }
-  }
+  Future<void> rejectCall(String callId, {String reason = 'declined'}) =>
+      _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/reject',
+          data: {'reason': reason},
+        );
+        final status = response.statusCode ?? 0;
+        if (status != 204 && status != 200) {
+          throw ApiException.fromResponse(status, _body(response.data));
+        }
+      });
 
-  Future<void> cancelCall(String callId) async {
-    final response = await dio.post<dynamic>('/api/v1/calls/$callId/cancel');
-    final status = response.statusCode ?? 0;
-    if (status != 204 && status != 200) {
-      throw ApiException.fromResponse(status, _body(response.data));
-    }
-  }
+  Future<void> cancelCall(String callId) => _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/cancel',
+          data: const <String, dynamic>{},
+        );
+        final status = response.statusCode ?? 0;
+        if (status != 204 && status != 200) {
+          throw ApiException.fromResponse(status, _body(response.data));
+        }
+      });
 
-  Future<void> leaveCall(String callId) async {
-    final response = await dio.post<dynamic>('/api/v1/calls/$callId/leave');
-    final status = response.statusCode ?? 0;
-    if (status != 204 && status != 200) {
-      throw ApiException.fromResponse(status, _body(response.data));
-    }
-  }
+  Future<void> leaveCall(String callId) => _mapDioRequest(() async {
+        final response = await dio.post<dynamic>(
+          '/api/v1/calls/$callId/leave',
+          data: const <String, dynamic>{},
+        );
+        final status = response.statusCode ?? 0;
+        if (status != 204 && status != 200) {
+          throw ApiException.fromResponse(status, _body(response.data));
+        }
+      });
 
-  Future<ActiveCallSummary?> activeCallForConversation(String conversationId) async {
-    final response = await dio.get<dynamic>(
-      '/api/v1/conversations/$conversationId/active-call',
-    );
-    final body = _ok(response);
-    final raw = body['active_call'];
-    if (raw is! Map<String, dynamic>) return null;
-    return ActiveCallSummary.fromJson(raw);
-  }
+  Future<ActiveCallSummary?> activeCallForConversation(String conversationId) =>
+      _mapDioRequest(() async {
+        final response = await dio.get<dynamic>(
+          '/api/v1/conversations/$conversationId/active-call',
+        );
+        final body = _ok(response);
+        final raw = body['active_call'];
+        if (raw is! Map<String, dynamic>) return null;
+        return ActiveCallSummary.fromJson(raw);
+      });
 
-  Future<List<ActiveCallSummary>> activeCalls() async {
-    final response = await dio.get<dynamic>('/api/v1/calls/active');
-    final body = _ok(response);
-    final rawList = body['calls'];
-    if (rawList is! List) return const [];
-    return rawList
-        .whereType<Map<String, dynamic>>()
-        .map(ActiveCallSummary.fromJson)
-        .toList();
-  }
+  Future<List<ActiveCallSummary>> activeCalls() => _mapDioRequest(() async {
+        final response = await dio.get<dynamic>('/api/v1/calls/active');
+        final body = _ok(response);
+        final rawList = body['calls'];
+        if (rawList is! List) return const [];
+        return rawList
+            .whereType<Map<String, dynamic>>()
+            .map(ActiveCallSummary.fromJson)
+            .toList();
+      });
 
   Future<List<Conversation>> conversations({int limit = 50}) async {
     final response = await dio.get<dynamic>(
@@ -637,7 +671,10 @@ class ApiClient {
 
   /// Advances the caller's history watermark for one conversation.
   Future<int> clearConversation(String conversationId) async {
-    final response = await dio.post<dynamic>('/api/v1/conversations/$conversationId/clear');
+    final response = await dio.post<dynamic>(
+      '/api/v1/conversations/$conversationId/clear',
+      data: const <String, dynamic>{},
+    );
     final body = _ok(response);
     return (body['cleared_seq'] as num?)?.toInt() ?? 0;
   }
@@ -645,7 +682,10 @@ class ApiClient {
   /// Advances the caller's history watermark across every conversation (direct
   /// and group). Returns a map of `conversationId -> clearedSeq`.
   Future<Map<String, int>> clearAllHistory() async {
-    final response = await dio.post<dynamic>('/api/v1/users/me/history/clear');
+    final response = await dio.post<dynamic>(
+      '/api/v1/users/me/history/clear',
+      data: const <String, dynamic>{},
+    );
     final body = _ok(response);
     final result = <String, int>{};
     final cleared = body['cleared'];
@@ -800,6 +840,24 @@ class ApiClient {
       options: Options(extra: {kSkipAuth: true}),
     );
     return AuthSession.fromJson(_ok(response, expected: expected));
+  }
+
+  /// Maps HTTP 5xx `DioExceptionType.badResponse` and transport `DioException`s
+  /// into typed [ApiException]s so callers never miss structured server errors
+  /// like `503 calls_unavailable` or leak raw Dio stack strings into the UI.
+  Future<T> _mapDioRequest<T>(Future<T> Function() run) async {
+    try {
+      return await run();
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.badResponse && error.response != null) {
+        final status = error.response!.statusCode ?? 500;
+        throw ApiException.fromResponse(status, _body(error.response!.data));
+      }
+      throw ApiException(
+        'network_error',
+        'Cannot reach server. Check your internet connection.',
+      );
+    }
   }
 
   /// Returns the JSON body or throws a typed [ApiException].

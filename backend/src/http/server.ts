@@ -27,6 +27,25 @@ export function buildServer(ctx: AppContext, logger: Logger): FastifyInstance {
     disableRequestLogging: true,
   });
 
+  // Accept empty `application/json` bodies as `{}` so bodyless JSON POSTs
+  // (such as mobile Dio calls to `/calls/:id/accept|join|token|cancel|leave`)
+  // are never rejected with `FST_ERR_CTP_EMPTY_JSON_BODY`. Encapsulated routes
+  // like `/api/v1/webhooks/livekit` still replace this parser in their own scope.
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_request, body, done) => {
+    const raw = typeof body === 'string' ? body : body.toString('utf8');
+    if (raw.trim() === '') {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(raw));
+    } catch (error) {
+      const parseErr = error instanceof Error ? error : new Error('Invalid JSON');
+      (parseErr as Error & { statusCode?: number }).statusCode = 400;
+      done(parseErr);
+    }
+  });
+
   app.addHook('onRequest', (request, _reply, done) => {
     request.userId = '';
     request.deviceId = '';

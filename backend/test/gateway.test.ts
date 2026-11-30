@@ -6,11 +6,14 @@ import { WebSocket } from 'ws';
 
 import { ChatGateway } from '../src/gateway/chat-gateway.js';
 import { NotificationService } from '../src/lib/fcm.js';
+import type { LiveKitClient } from '../src/lib/livekit.js';
 import { createContext } from '../src/http/context.js';
+import { buildServer } from '../src/http/server.js';
 import { createLogger } from '../src/lib/logger.js';
 import { signAccessToken } from '../src/lib/tokens.js';
 import {
   TEST_CONFIG,
+  auth,
   createDirect,
   createGroup,
   createHarness,
@@ -696,5 +699,85 @@ describe('chat gateway', () => {
     expect(offline.online).toBe(false);
 
     bobSocket.close();
+  });
+
+  it('delivers call_incoming, call_accepted, and call_ended frames end-to-end over WebSocket', async () => {
+    const fakeLiveKit: LiveKitClient = {
+      enabled: true,
+      publicUrl: 'wss://livekit.test.local',
+      createRoom: async () => undefined,
+      deleteRoom: async () => undefined,
+      listRooms: async () => [],
+      mintToken: async () => ({ token: 'fake-lk-jwt', expiresIn: 600 }),
+      verifyWebhook: async () => {
+        throw new Error('unused');
+      },
+    };
+    const callCtx = createContext(TEST_CONFIG, harness.db, harness.redis, undefined, {
+      livekit: fakeLiveKit,
+    });
+    const callApp = buildServer(callCtx, createLogger(TEST_CONFIG, 'test-gw-calls'));
+    await callApp.ready();
+
+    try {
+      const { alice, bob, conversationId } = await pair();
+      const aliceSocket = await connect(alice);
+      const bobSocket = await connect(bob);
+
+      // Caller starts 1:1 call -> Callee receives `call_incoming` over WS.
+      const startRes = await callApp.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${conversationId}/calls`,
+        headers: auth(alice),
+        payload: { media_type: 'voice' },
+      });
+      expect(startRes.statusCode).toBe(201);
+      const callId = startRes.json().call.id as string;
+
+      const incoming = await bobSocket.wait((frame) => frame.type === 'call_incoming');
+      expect(incoming).toMatchObject({
+        type: 'call_incoming',
+        call_id: callId,
+        conversation_id: conversationId,
+        call_type: '1on1',
+        media_type: 'voice',
+      });
+
+      // Callee accepts -> Caller receives `call_accepted` over WS.
+      const acceptRes = await callApp.inject({
+        method: 'POST',
+        url: `/api/v1/calls/${callId}/accept`,
+        headers: { ...auth(bob), 'content-type': 'application/json' },
+      });
+      expect(acceptRes.statusCode).toBe(200);
+
+      const accepted = await aliceSocket.wait((frame) => frame.type === 'call_accepted');
+      expect(accepted).toMatchObject({
+        type: 'call_accepted',
+        call_id: callId,
+        accepted_by: bob.id,
+      });
+
+      // Caller leaves -> Callee receives `call_ended` over WS.
+      const leaveRes = await callApp.inject({
+        method: 'POST',
+        url: `/api/v1/calls/${callId}/leave`,
+        headers: { ...auth(alice), 'content-type': 'application/json' },
+      });
+      expect(leaveRes.statusCode).toBe(204);
+
+      const ended = await bobSocket.wait((frame) => frame.type === 'call_ended');
+      expect(ended).toMatchObject({
+        type: 'call_ended',
+        call_id: callId,
+        reason: 'hangup',
+      });
+
+      aliceSocket.close();
+      bobSocket.close();
+    } finally {
+      await callApp.close();
+      await callCtx.broker.close();
+    }
   });
 });

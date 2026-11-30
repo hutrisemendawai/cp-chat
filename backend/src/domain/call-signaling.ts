@@ -86,22 +86,37 @@ export class CallSignalingService {
       }
     }
 
-    const minted = await this.livekit.mintToken({
-      roomName: call.room_name,
-      userId: caller.id,
-      displayName: caller.nickname ?? caller.name,
-      metadata: JSON.stringify({
-        avatar_url: caller.avatar_url,
-        device_id: input.deviceId,
-      }),
-    });
+    let minted: Awaited<ReturnType<LiveKitClient['mintToken']>>;
+    try {
+      minted = await this.livekit.mintToken({
+        roomName: call.room_name,
+        userId: caller.id,
+        displayName: caller.nickname ?? caller.name,
+        metadata: JSON.stringify({
+          avatar_url: caller.avatar_url,
+          device_id: input.deviceId,
+        }),
+      });
+    } catch (error) {
+      if (!outcome.joinedExisting) {
+        await this.calls.markRoomFinished(call.room_name, 'token_mint_failed').catch((cleanupErr) => {
+          this.logger.warn({ err: cleanupErr, room_name: call.room_name }, 'Failed to mark call finished after mintToken error');
+        });
+        await this.livekit.deleteRoom(call.room_name);
+      }
+      throw error;
+    }
 
-    await this.markUserBusy(caller.id, call.id);
-    await this.cacheActiveCall(call);
+    try {
+      await this.markUserBusy(caller.id, call.id);
+      await this.cacheActiveCall(call);
+    } catch (error) {
+      this.logger.error({ err: error, call_id: call.id }, 'Failed to update Redis call cache in startCall');
+    }
 
     if (call.type === '1on1' && outcome.peerId) {
       if (outcome.autoAcceptedCollision) {
-        await this.publishBroadcast(
+        await this.safePublishBroadcast(
           [outcome.peerId],
           {
             type: 'call_accepted',
@@ -115,7 +130,7 @@ export class CallSignalingService {
         const expiresAtIso = call.ring_expires_at?.toISOString() ?? null;
         const expiresAtMs = call.ring_expires_at?.getTime();
 
-        await this.publishBroadcast(
+        await this.safePublishBroadcast(
           [outcome.peerId],
           {
             type: 'call_incoming',
@@ -134,7 +149,10 @@ export class CallSignalingService {
           call.conversation_id,
         );
 
-        await this.pushCallEvent({
+        // Always dispatch FCM for 1:1 call invites (skipOnlineDevices: false) so
+        // backgrounded, Doze-frozen, or zombie-socket callees ring immediately.
+        // Clients deduplicate WS + FCM delivery by `call_id`.
+        await this.safePushCallEvent({
           recipientUserIds: [outcome.peerId],
           type: 'call_invite',
           call,
@@ -143,14 +161,14 @@ export class CallSignalingService {
           callerId: caller.id,
           callerName: caller.nickname ?? caller.name,
           expiresAtMs,
-          skipOnlineDevices: true,
+          skipOnlineDevices: false,
           respectDnd: true,
         });
       }
     } else if (call.type === 'group') {
       const others = outcome.memberIds.filter((id) => id !== caller.id);
       if (!outcome.joinedExisting) {
-        await this.publishBroadcast(
+        await this.safePublishBroadcast(
           outcome.memberIds,
           {
             type: 'group_call_started',
@@ -168,7 +186,7 @@ export class CallSignalingService {
           call.conversation_id,
         );
 
-        await this.pushCallEvent({
+        await this.safePushCallEvent({
           recipientUserIds: others,
           type: 'group_call_started',
           call,
@@ -180,7 +198,7 @@ export class CallSignalingService {
           respectDnd: true,
         });
       } else {
-        await this.publishBroadcast(
+        await this.safePublishBroadcast(
           outcome.memberIds,
           {
             type: 'group_call_updated',
@@ -406,11 +424,37 @@ export class CallSignalingService {
     const outcome = await this.calls.cancelCall(input.callId, input.userId);
     if (!outcome.transitioned) return;
 
-    const { call, memberIds } = outcome;
+    const { call, memberIds, wasActive } = outcome;
     await this.livekit.deleteRoom(call.room_name);
     await this.clearActiveCall(call.conversation_id, memberIds);
 
     const others = memberIds.filter((id) => id !== input.userId);
+    if (wasActive) {
+      await this.publishBroadcast(
+        others,
+        {
+          type: 'call_ended',
+          call_id: call.id,
+          conversation_id: call.conversation_id,
+          reason: 'hangup',
+        },
+        call.conversation_id,
+      );
+      await this.pushCallEvent({
+        recipientUserIds: others,
+        type: 'call_ended',
+        call,
+        conversationType: 'direct',
+        conversationName: '',
+        callerId: input.userId,
+        callerName: '',
+        reason: 'hangup',
+        skipOnlineDevices: false,
+        respectDnd: false,
+      });
+      return;
+    }
+
     await this.publishBroadcast(
       others,
       {
@@ -722,6 +766,34 @@ export class CallSignalingService {
     ];
     if (keys.length > 0) {
       await this.redis.del(...keys);
+    }
+  }
+
+  private async safePublishBroadcast(
+    userIds: string[],
+    frame: Record<string, unknown>,
+    conversationId: string,
+  ): Promise<void> {
+    try {
+      await this.publishBroadcast(userIds, frame, conversationId);
+    } catch (error) {
+      this.logger.error(
+        { err: error, conversation_id: conversationId, frame_type: frame.type },
+        'Failed to publish call broadcast',
+      );
+    }
+  }
+
+  private async safePushCallEvent(
+    input: Parameters<CallSignalingService['pushCallEvent']>[0],
+  ): Promise<void> {
+    try {
+      await this.pushCallEvent(input);
+    } catch (error) {
+      this.logger.error(
+        { err: error, call_id: input.call.id, push_type: input.type },
+        'Failed to send call push notification',
+      );
     }
   }
 

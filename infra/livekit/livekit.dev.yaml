@@ -1,5 +1,6 @@
 # Self-hosted LiveKit SFU configuration for local LAN / Android emulator dev
-# Usage: LIVEKIT_CONFIG_FILE=./infra/livekit/livekit.dev.yaml docker compose up -d livekit
+# Rendered at container boot by infra/livekit/entrypoint.sh.
+# Usage: LIVEKIT_CONFIG_FILE=./infra/livekit/livekit.dev.yaml ./scripts/restart-backend.sh --with-livekit
 
 port: 7880
 bind_addresses:
@@ -10,6 +11,10 @@ rtc:
   port_range_end: 50100
   tcp_port: 7881
   use_external_ip: false
+  # Set LIVEKIT_NODE_IP in .env to your host LAN IP (e.g. 192.168.1.20) for
+  # physical Android devices; entrypoint.sh omits this line when unset and
+  # disables loopback candidates automatically when set.
+  node_ip: __LIVEKIT_NODE_IP__
   enable_loopback_candidate: true
 
 redis:
@@ -25,9 +30,9 @@ turn:
   enabled: false
 
 webhook:
-  api_key: ""
+  api_key: "__LIVEKIT_API_KEY__"
   urls:
-    - http://127.0.0.1:8080/api/v1/webhooks/livekit
+    - http://127.0.0.1:__API_PORT__/api/v1/webhooks/livekit
 
 logging:
   level: info

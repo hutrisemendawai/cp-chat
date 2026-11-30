@@ -30,6 +30,7 @@ class FakeLiveKitClient implements LiveKitClient {
   readonly publicUrl = 'wss://livekit.test.local';
   readonly createdRooms = new Set<string>();
   readonly deletedRooms: string[] = [];
+  failNextMintToken = false;
   private readonly receiver = new WebhookReceiver(TEST_LK_KEY, TEST_LK_SECRET);
 
   async createRoom(roomName: string): Promise<void> {
@@ -52,6 +53,10 @@ class FakeLiveKitClient implements LiveKitClient {
     displayName: string;
     metadata?: string;
   }): Promise<{ token: string; expiresIn: number }> {
+    if (this.failNextMintToken) {
+      this.failNextMintToken = false;
+      throw new Error('simulated mintToken failure');
+    }
     const token = new AccessToken(TEST_LK_KEY, TEST_LK_SECRET, {
       identity: input.userId,
       name: input.displayName,
@@ -137,6 +142,7 @@ describe('Voice & Video Calls (LiveKit orchestration)', () => {
     await truncateAll(harness.db);
     fakeLiveKit.createdRooms.clear();
     fakeLiveKit.deletedRooms.length = 0;
+    fakeLiveKit.failNextMintToken = false;
   });
 
   it('runs a full 1:1 call lifecycle (start -> accept -> refresh token -> leave)', async () => {
@@ -436,5 +442,206 @@ describe('Voice & Video Calls (LiveKit orchestration)', () => {
       headers: auth(bob),
     });
     expect(afterFinish.json().active_call).toBeNull();
+  });
+
+  it('NET-1 regression: accepts empty application/json bodies on all bodyless call POST routes', async () => {
+    const alice = await registerUser(harness, 'Alice');
+    const bob = await registerUser(harness, 'Bob');
+    const carol = await registerUser(harness, 'Carol');
+    const convDirect = await createDirect(harness, alice, bob);
+    const convGroup = await createGroup(harness, alice, [bob, carol], 'Team');
+
+    // 1:1 start -> accept -> token -> leave (all with content-type: application/json and NO body)
+    const start1 = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convDirect}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(start1.statusCode).toBe(201);
+    const call1 = start1.json().call.id as string;
+
+    const acceptRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${call1}/accept`,
+      headers: { ...auth(bob), 'content-type': 'application/json' },
+    });
+    expect(acceptRes.statusCode).toBe(200);
+
+    const tokenRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${call1}/token`,
+      headers: { ...auth(bob), 'content-type': 'application/json' },
+    });
+    expect(tokenRes.statusCode).toBe(200);
+
+    const leaveRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${call1}/leave`,
+      headers: { ...auth(alice), 'content-type': 'application/json' },
+    });
+    expect(leaveRes.statusCode).toBe(204);
+
+    // 1:1 start -> cancel with empty application/json body
+    const start2 = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convDirect}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(start2.statusCode).toBe(201);
+    const call2 = start2.json().call.id as string;
+
+    const cancelRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${call2}/cancel`,
+      headers: { ...auth(alice), 'content-type': 'application/json' },
+    });
+    expect(cancelRes.statusCode).toBe(204);
+
+    // Group start -> join with empty application/json body
+    const startGroup = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convGroup}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(startGroup.statusCode).toBe(201);
+    const groupCallId = startGroup.json().call.id as string;
+
+    const joinRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${groupCallId}/join`,
+      headers: { ...auth(bob), 'content-type': 'application/json' },
+    });
+    expect(joinRes.statusCode).toBe(200);
+  });
+
+  it('INF-1 regression: returns 503 calls_unavailable when LiveKit is unconfigured', async () => {
+    const disabledConfig = loadConfig({
+      ...process.env,
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'fatal',
+      DATABASE_URL: TEST_CONFIG.DATABASE_URL,
+      REDIS_URL: TEST_CONFIG.REDIS_URL,
+      JWT_SECRET: TEST_CONFIG.JWT_SECRET,
+      S3_DRIVER: 'memory',
+      LIVEKIT_API_KEY: '',
+      LIVEKIT_API_SECRET: '',
+    });
+    const disabledCtx = createContext(disabledConfig, harness.db, harness.redis);
+    const disabledApp = buildServer(disabledCtx, createLogger(disabledConfig, 'test-calls-disabled'));
+    await disabledApp.ready();
+
+    try {
+      const alice = await registerUser(harness, 'Alice');
+      const bob = await registerUser(harness, 'Bob');
+      const convId = await createDirect(harness, alice, bob);
+
+      const res = await disabledApp.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${convId}/calls`,
+        headers: auth(alice),
+        payload: { media_type: 'voice' },
+      });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error.code).toBe('calls_unavailable');
+    } finally {
+      await disabledApp.close();
+      await disabledCtx.broker.close();
+    }
+  });
+
+  it('SIG-3 regression: caller cancel after callee just accepted ends the active 1:1 call cleanly', async () => {
+    const alice = await registerUser(harness, 'Alice');
+    const bob = await registerUser(harness, 'Bob');
+    const convId = await createDirect(harness, alice, bob);
+
+    const startRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convId}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(startRes.statusCode).toBe(201);
+    const callId = startRes.json().call.id as string;
+    const roomName = startRes.json().call.room_name as string;
+
+    const acceptRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${callId}/accept`,
+      headers: auth(bob),
+    });
+    expect(acceptRes.statusCode).toBe(200);
+    expect(acceptRes.json().call.status).toBe('active');
+
+    // Caller's cancel arrives right after Bob accepted.
+    const cancelRes = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/calls/${callId}/cancel`,
+      headers: auth(alice),
+    });
+    expect(cancelRes.statusCode).toBe(204);
+
+    const row = await ctx.calls.findById(callId);
+    expect(row?.status).toBe('ended');
+    expect(row?.end_reason).toBe('hangup');
+    expect(fakeLiveKit.deletedRooms).toContain(roomName);
+  });
+
+  it('SIG-3 regression: expired ringing call in another chat does not cause false 409 callee_busy', async () => {
+    const alice = await registerUser(harness, 'Alice');
+    const bob = await registerUser(harness, 'Bob');
+    const carol = await registerUser(harness, 'Carol');
+    const convAB = await createDirect(harness, alice, bob);
+    const convCB = await createDirect(harness, carol, bob);
+
+    const first = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convAB}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(first.statusCode).toBe(201);
+    const expiredCallId = first.json().call.id as string;
+
+    // Expire Conv 1's ring without running the sweeper yet.
+    await harness.db.query(
+      `UPDATE calls SET ring_expires_at = NOW() - INTERVAL '5 seconds' WHERE id = $1`,
+      [expiredCallId],
+    );
+
+    // Carol calls Bob in Conv 2 -> must succeed with 201, NOT 409 callee_busy.
+    const second = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convCB}/calls`,
+      headers: auth(carol),
+      payload: { media_type: 'voice' },
+    });
+    expect(second.statusCode).toBe(201);
+  });
+
+  it('SIG-3 regression: rolls back DB call and deletes LiveKit room if mintToken throws after createRoom', async () => {
+    const alice = await registerUser(harness, 'Alice');
+    const bob = await registerUser(harness, 'Bob');
+    const convId = await createDirect(harness, alice, bob);
+
+    fakeLiveKit.failNextMintToken = true;
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/conversations/${convId}/calls`,
+      headers: auth(alice),
+      payload: { media_type: 'voice' },
+    });
+    expect(res.statusCode).toBe(500);
+    expect(fakeLiveKit.deletedRooms.length).toBe(1);
+
+    const active = await harness.app.inject({
+      method: 'GET',
+      url: `/api/v1/conversations/${convId}/active-call`,
+      headers: auth(alice),
+    });
+    expect(active.statusCode).toBe(200);
+    expect(active.json().active_call).toBeNull();
   });
 });

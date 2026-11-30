@@ -112,33 +112,38 @@ class _ActiveCallScreenState extends ConsumerState<ActiveCallScreen> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // Main media canvas
+              // Main media canvas (or prominent error card on failure for both 1:1 and group)
               Positioned.fill(
-                child: call.isGroup
-                    ? Padding(
-                        padding: const EdgeInsets.only(top: 64, bottom: 96),
-                        child: GroupCallGrid(
-                          participants: call.participants,
-                          onVisibleParticipantsChanged:
-                              controller.setSubscribedVideoParticipants,
-                        ),
+                child: call.status == CallStatus.failed
+                    ? _CallErrorCard(
+                        message: call.errorMessage ?? 'Could not connect call.',
+                        onDismiss: controller.dismissTerminal,
                       )
-                    : _OneOnOneCanvas(
-                        call: call,
-                        title: title,
-                        statusLabel: statusLabel,
-                        pipOffset: _pipOffset,
-                        onPipDragged: (delta, size) {
-                          setState(() {
-                            _pipOffset = Offset(
-                              (_pipOffset.dx + delta.dx)
-                                  .clamp(8.0, (size.width - 120).clamp(8.0, size.width)),
-                              (_pipOffset.dy + delta.dy)
-                                  .clamp(68.0, (size.height - 260).clamp(68.0, size.height)),
-                            );
-                          });
-                        },
-                      ),
+                    : call.isGroup
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 64, bottom: 96),
+                            child: GroupCallGrid(
+                              participants: call.participants,
+                              onVisibleParticipantsChanged:
+                                  controller.setSubscribedVideoParticipants,
+                            ),
+                          )
+                        : _OneOnOneCanvas(
+                            call: call,
+                            title: title,
+                            statusLabel: statusLabel,
+                            pipOffset: _pipOffset,
+                            onPipDragged: (delta, size) {
+                              setState(() {
+                                _pipOffset = Offset(
+                                  (_pipOffset.dx + delta.dx)
+                                      .clamp(8.0, (size.width - 120).clamp(8.0, size.width)),
+                                  (_pipOffset.dy + delta.dy)
+                                      .clamp(68.0, (size.height - 260).clamp(68.0, size.height)),
+                                );
+                              });
+                            },
+                          ),
               ),
 
               // Top overlay bar
@@ -268,28 +273,94 @@ class _ActiveCallScreenState extends ConsumerState<ActiveCallScreen> {
                 ),
 
               // Bottom call controls bar
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: 20,
-                child: Center(
-                  child: CallControlsBar(
-                    audioMuted: call.localAudioMuted,
-                    videoEnabled: call.localVideoEnabled,
-                    audioRoute: call.audioRoute,
-                    availableAudioRoutes: call.availableAudioRoutes,
-                    isGroup: call.isGroup,
-                    onToggleMute: () => unawaited(controller.toggleMute()),
-                    onToggleCamera: () => unawaited(_onToggleCamera()),
-                    onFlipCamera: () => unawaited(controller.flipCamera()),
-                    onSelectAudioRoute: (route) =>
-                        unawaited(controller.setAudioRoute(route)),
-                    onShowParticipants: call.isGroup
-                        ? () => _showParticipantsSheet(call.participants)
-                        : null,
-                    onHangUp: () => unawaited(controller.hangUp()),
+              if (call.status != CallStatus.failed)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 20,
+                  child: Center(
+                    child: CallControlsBar(
+                      audioMuted: call.localAudioMuted,
+                      videoEnabled: call.localVideoEnabled,
+                      audioRoute: call.audioRoute,
+                      availableAudioRoutes: call.availableAudioRoutes,
+                      isGroup: call.isGroup,
+                      onToggleMute: () => unawaited(controller.toggleMute()),
+                      onToggleCamera: () => unawaited(_onToggleCamera()),
+                      onFlipCamera: () => unawaited(controller.flipCamera()),
+                      onSelectAudioRoute: (route) =>
+                          unawaited(controller.setAudioRoute(route)),
+                      onShowParticipants: call.isGroup
+                          ? () => _showParticipantsSheet(call.participants)
+                          : null,
+                      onHangUp: () => unawaited(controller.hangUp()),
+                    ),
                   ),
                 ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CallErrorCard extends StatelessWidget {
+  const _CallErrorCard({
+    required this.message,
+    required this.onDismiss,
+  });
+
+  final String message;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: Colors.red.shade900.withValues(alpha: 0.92),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.red.shade400.withValues(alpha: 0.6)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.error_outline,
+                color: Colors.white,
+                size: 48,
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Call Failed',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 20),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  foregroundColor: Colors.red.shade900,
+                ),
+                onPressed: onDismiss,
+                child: const Text('Dismiss'),
               ),
             ],
           ),

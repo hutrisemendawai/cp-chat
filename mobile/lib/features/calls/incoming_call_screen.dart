@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/call_models.dart';
@@ -44,16 +43,40 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen>
       final result =
           await ref.read(callControllerProvider.notifier).acceptIncoming();
       if (!mounted) return;
-      if (result == CallStartFeedback.permissionPermanentlyDenied) {
-        await _showPermissionSettingsDialog();
-      } else if (result == CallStartFeedback.permissionDenied) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Microphone permission is required to answer calls.'),
-          ),
-        );
-      } else if (result == CallStartFeedback.started) {
-        context.go('/call/active');
+      switch (result.feedback) {
+        case CallStartFeedback.started:
+          // Navigation to `/call/active` is owned by `CpChatApp`'s CallState
+          // listener (`router.pushReplacement('/call/active')`), preserving the
+          // back stack for minimize & pop.
+          return;
+        case CallStartFeedback.permissionPermanentlyDenied:
+          await _showPermissionSettingsDialog();
+        case CallStartFeedback.permissionDenied:
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                result.message ?? 'Microphone permission is required to answer calls.',
+              ),
+            ),
+          );
+        case CallStartFeedback.unavailable:
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                result.message ??
+                    'Voice & video calling is currently unavailable on the server.',
+              ),
+            ),
+          );
+        case CallStartFeedback.busy:
+        case CallStartFeedback.calleeBusy:
+        case CallStartFeedback.cameraDeniedAudioFallback:
+        case CallStartFeedback.failed:
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(result.message ?? 'Could not connect call.'),
+            ),
+          );
       }
     } finally {
       if (mounted) setState(() => _handling = false);
@@ -106,7 +129,9 @@ class _IncomingCallScreenState extends ConsumerState<IncomingCallScreen>
     final isVideo = invite?.mediaType == CallMediaType.video;
     final subtitle = call.status == CallStatus.ended
         ? (call.endReason ?? 'Call ended')
-        : (isVideo ? 'Incoming video call' : 'Incoming voice call');
+        : call.status == CallStatus.failed
+            ? (call.errorMessage ?? 'Could not connect call')
+            : (isVideo ? 'Incoming video call' : 'Incoming voice call');
 
     return PopScope(
       canPop: false,

@@ -46,4 +46,5 @@
 -dontwarn org.webrtc.**
 -keep class com.cloudwebrtc.webrtc.** { *; }
 -keep class io.livekit.** { *; }
+-keep class com.twilio.audioswitch.** { *; }
 -keep class com.cpchat.mobile.CallForegroundService { *; }

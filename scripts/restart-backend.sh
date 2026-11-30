@@ -123,7 +123,7 @@ API_PORT="$(read_env_var API_PORT 8080)"
 GATEWAY_PORT="$(read_env_var GATEWAY_PUBLISHED_PORT 8081)"
 LIVEKIT_API_KEY="$(read_env_var LIVEKIT_API_KEY "")"
 LIVEKIT_API_SECRET="$(read_env_var LIVEKIT_API_SECRET "")"
-LIVEKIT_CONFIG_FILE="$(read_env_var LIVEKIT_CONFIG_FILE "./infra/livekit/livekit.yaml")"
+LIVEKIT_CONFIG_FILE="$(read_env_var LIVEKIT_CONFIG_FILE "./infra/livekit/livekit.dev.yaml")"
 BROKER="$(read_env_var BROKER "redis")"
 MESSAGE_STORE="$(read_env_var MESSAGE_STORE "postgres")"
 
@@ -257,6 +257,14 @@ case "${LIVEKIT_MODE}" in
 esac
 
 if [[ "${INCLUDE_LIVEKIT}" -eq 1 ]]; then
+  if [[ -z "${LIVEKIT_API_KEY}" || -z "${LIVEKIT_API_SECRET}" ]]; then
+    err "LIVEKIT_API_KEY and LIVEKIT_API_SECRET must both be set in .env before starting LiveKit."
+    exit 1
+  fi
+  if (( ${#LIVEKIT_API_SECRET} < 32 )); then
+    err "LIVEKIT_API_SECRET must be at least 32 characters long (current length: ${#LIVEKIT_API_SECRET})."
+    exit 1
+  fi
   if [[ ! -f "${LIVEKIT_CONFIG_FILE}" ]]; then
     err "LiveKit config file not found: ${LIVEKIT_CONFIG_FILE}"
     exit 1
@@ -282,6 +290,15 @@ fi
 
 if [[ "${INCLUDE_LIVEKIT}" -eq 1 ]]; then
   wait_for_service_health livekit 45
+  if command -v curl >/dev/null 2>&1; then
+    wait_for_http "LiveKit SFU" "http://127.0.0.1:7880" 30
+  fi
+  if compose exec -T api node -e "fetch(process.env.LIVEKIT_URL).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; then
+    ok "REST API container can reach LiveKit at SERVICE_LIVEKIT_URL."
+  else
+    err "REST API container cannot reach LiveKit at SERVICE_LIVEKIT_URL (check host firewall / docker0 UFW rules)."
+    exit 1
+  fi
 fi
 
 echo

@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -67,7 +68,14 @@ class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // Never restart into foreground on an OS-delivered null intent
+            // (Android 14+ throws ForegroundServiceStartNotAllowedException).
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 stopForegroundCompat()
                 stopSelf()
@@ -80,40 +88,57 @@ class CallForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Ongoing call"
-                val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE) ?: "Tap to return to call"
-                val withCamera = intent?.getBooleanExtra(EXTRA_WITH_CAMERA, false) ?: false
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "Ongoing call"
+                val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: "Tap to return to call"
+                val withCamera = intent.getBooleanExtra(EXTRA_WITH_CAMERA, false)
                 ensureChannel()
                 val notification = buildNotification(title, subtitle)
                 promoteToForeground(notification, withCamera)
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
 
     private fun promoteToForeground(notification: Notification, withCamera: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO,
-            ) == PackageManager.PERMISSION_GRANTED
-            val hasCam = withCamera && ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.CAMERA,
-            ) == PackageManager.PERMISSION_GRANTED
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                val hasCam = withCamera && ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
 
-            var types = 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (hasMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                if (hasCam) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            }
-            if (types != 0) {
-                startForeground(NOTIFICATION_ID, notification, types)
+                var types = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    if (hasMic) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (hasCam) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                if (types != 0) {
+                    startForeground(NOTIFICATION_ID, notification, types)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Android 14+ throws MissingForegroundServiceTypeException on
+                    // 2-arg startForeground() when no matching permission is granted.
+                    Log.w(
+                        "CallFGS",
+                        "Skipping startForeground on API 34+: no eligible FGS permissions granted",
+                    )
+                    stopSelf()
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            Log.w("CallFGS", "startForeground denied by SecurityException: ${e.message}")
+            stopSelf()
+        } catch (e: IllegalStateException) {
+            // Covers ForegroundServiceStartNotAllowedException (subclass on API 31+).
+            Log.w("CallFGS", "startForeground not allowed in current state: ${e.message}")
+            stopSelf()
         }
     }
 

@@ -29,6 +29,25 @@ async function main() {
   const ctx = createContext(config, db, redis, logs);
   await ctx.notifications.initialize();
 
+  logger.info(
+    {
+      livekit_enabled: ctx.livekit.enabled,
+      livekit_url: config.LIVEKIT_URL,
+      livekit_public_url: config.LIVEKIT_PUBLIC_URL,
+    },
+    'LiveKit calling status',
+  );
+  if (
+    config.NODE_ENV === 'production' &&
+    ctx.livekit.enabled &&
+    /(?:^|\/\/)(?:10\.0\.2\.2|localhost|127\.0\.0\.1)(?::|\/|$)/i.test(config.LIVEKIT_PUBLIC_URL)
+  ) {
+    logger.warn(
+      { livekit_public_url: config.LIVEKIT_PUBLIC_URL },
+      'LIVEKIT_PUBLIC_URL points to a loopback/emulator address in production; physical devices will not be able to connect',
+    );
+  }
+
   const callSweeper = new CallSweeper(ctx.callSignaling, createLogger(config, 'call-sweeper'));
   callSweeper.start();
 

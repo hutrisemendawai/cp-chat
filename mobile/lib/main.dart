@@ -3,8 +3,12 @@ import 'dart:isolate';
 import 'dart:ui' show IsolateNameServer;
 
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:livekit_client/livekit_client.dart'
+    // ignore: experimental_member_use
+    show AudioSessionOptions, LiveKitClient;
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
@@ -35,11 +39,27 @@ import 'features/profile/user_profile_screen.dart';
 import 'features/search/search_screen.dart';
 import 'features/splash/splash_screen.dart';
 
+final GlobalKey<ScaffoldMessengerState> rootScaffoldMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Registered before runApp so a push that arrives while the app is backgrounded
   // or swiped away is handled by the headless isolate, not silently dropped.
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+
+  // Initialize LiveKit WebRTC with Android voice-communication audio attributes
+  // before any Room creates its AudioDeviceModule.
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await LiveKitClient.initialize(
+        // ignore: experimental_member_use
+        initialAudioSessionOptions: const AudioSessionOptions.communication(),
+      );
+    } catch (error) {
+      debugPrint('LiveKitClient.initialize failed: $error');
+    }
+  }
 
   // Hydrate storage roots, device id, and persisted session before the first frame
   // so AppDatabase.forAccountLazy resolves its canonical filePath immediately.
@@ -461,7 +481,17 @@ class _CpChatAppState extends ConsumerState<CpChatApp> with WidgetsBindingObserv
       return;
     }
     if (target.actionId == LocalNotificationService.actionCallAccept) {
-      unawaited(controller.acceptIncoming(inviteOverride: invite));
+      unawaited(_acceptFromNotification(invite));
+      return;
+    }
+    // If already ringing for this call in memory, focus `/call/incoming`
+    // directly so tapping the notification isn't dropped by `_recentInvites`.
+    if (controller.isRingingFor(callId)) {
+      final router = ref.read(routerProvider);
+      final location = router.routeInformationProvider.value.uri.path;
+      if (location != '/call/incoming') {
+        router.push('/call/incoming');
+      }
       return;
     }
     unawaited(
@@ -475,6 +505,34 @@ class _CpChatAppState extends ConsumerState<CpChatApp> with WidgetsBindingObserv
         'caller_name': target.callerName ?? 'Incoming call',
         if (target.expiresAtMs != null) 'expires_at': '${target.expiresAtMs}',
       }),
+    );
+  }
+
+  Future<void> _acceptFromNotification(IncomingCallInvite invite) async {
+    final result = await ref
+        .read(callControllerProvider.notifier)
+        .acceptIncoming(inviteOverride: invite);
+    if (!mounted || result.isStarted) return;
+    final messenger = rootScaffoldMessengerKey.currentState;
+    if (messenger == null) return;
+    final perms = ref.read(callPermissionServiceProvider);
+    final isPermanentDeny =
+        result.feedback == CallStartFeedback.permissionPermanentlyDenied;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          result.message ??
+              (isPermanentDeny
+                  ? 'Microphone permission is required in Android settings to answer calls.'
+                  : 'Could not answer call.'),
+        ),
+        action: isPermanentDeny
+            ? SnackBarAction(
+                label: 'Settings',
+                onPressed: () => unawaited(perms.openSettings()),
+              )
+            : null,
+      ),
     );
   }
 
@@ -530,6 +588,7 @@ class _CpChatAppState extends ConsumerState<CpChatApp> with WidgetsBindingObserv
       key: ValueKey<String>('app:$accountId'),
       child: MaterialApp.router(
         title: 'CP Chat',
+        scaffoldMessengerKey: rootScaffoldMessengerKey,
         debugShowCheckedModeBanner: false,
         routerConfig: router,
         theme: AppTheme.light,

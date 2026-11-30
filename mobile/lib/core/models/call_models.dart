@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:livekit_client/livekit_client.dart'
-    show ConnectionQuality, VideoTrack;
+    show ConnectionQuality, DisconnectReason, VideoTrack;
 
 enum CallType {
   oneOnOne('1on1'),
@@ -259,12 +259,51 @@ class CallMediaSnapshot {
   final ConnectionQuality localQuality;
 }
 
-enum CallMediaConnectionEvent {
+enum CallMediaConnectionEventKind {
   connected,
   reconnecting,
   reconnected,
   disconnected,
   remoteParticipantJoined,
+}
+
+@immutable
+class CallMediaConnectionEvent {
+  const CallMediaConnectionEvent._(this.kind) : disconnectReason = null;
+
+  const CallMediaConnectionEvent.disconnected({DisconnectReason? reason})
+      : kind = CallMediaConnectionEventKind.disconnected,
+        disconnectReason = reason;
+
+  static const CallMediaConnectionEvent connected =
+      CallMediaConnectionEvent._(CallMediaConnectionEventKind.connected);
+  static const CallMediaConnectionEvent reconnecting =
+      CallMediaConnectionEvent._(CallMediaConnectionEventKind.reconnecting);
+  static const CallMediaConnectionEvent reconnected =
+      CallMediaConnectionEvent._(CallMediaConnectionEventKind.reconnected);
+  static const CallMediaConnectionEvent remoteParticipantJoined =
+      CallMediaConnectionEvent._(
+        CallMediaConnectionEventKind.remoteParticipantJoined,
+      );
+
+  final CallMediaConnectionEventKind kind;
+  final DisconnectReason? disconnectReason;
+
+  bool get isCleanRemoteDisconnect =>
+      disconnectReason == DisconnectReason.roomDeleted ||
+      disconnectReason == DisconnectReason.participantRemoved ||
+      disconnectReason == DisconnectReason.clientInitiated;
+}
+
+class CallMediaException implements Exception {
+  const CallMediaException(this.reason, this.detail, {this.cause});
+
+  final String reason;
+  final String detail;
+  final Object? cause;
+
+  @override
+  String toString() => detail;
 }
 
 @immutable

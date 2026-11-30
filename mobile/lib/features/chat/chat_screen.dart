@@ -312,7 +312,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     String? peerAvatarUrl,
     bool allowAudioFallback = false,
   }) async {
-    final feedback = await ref.read(callControllerProvider.notifier).startCall(
+    final result = await ref.read(callControllerProvider.notifier).startCall(
           conversationId: widget.conversationId,
           mediaType: mediaType,
           isGroup: isGroup,
@@ -322,7 +322,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         );
     if (!mounted) return;
     await _handleCallFeedback(
-      feedback,
+      result,
       onAudioFallback: () => _startCall(
         mediaType: CallMediaType.voice,
         isGroup: isGroup,
@@ -337,20 +337,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     ActiveCallSummary summary, {
     required String title,
   }) async {
-    final feedback = await ref.read(callControllerProvider.notifier).joinGroupCall(
+    final result = await ref.read(callControllerProvider.notifier).joinGroupCall(
           summary,
           title: title,
           enableVideo: summary.isVideo,
         );
     if (!mounted) return;
-    await _handleCallFeedback(feedback);
+    await _handleCallFeedback(result);
   }
 
   Future<void> _handleCallFeedback(
-    CallStartFeedback feedback, {
+    CallStartResult result, {
     Future<void> Function()? onAudioFallback,
   }) async {
-    switch (feedback) {
+    switch (result.feedback) {
       case CallStartFeedback.started:
         return;
       case CallStartFeedback.permissionPermanentlyDenied:
@@ -404,21 +404,40 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         }
       case CallStartFeedback.permissionDenied:
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Microphone permission is required for calls.'),
+          SnackBar(
+            content: Text(
+              result.message ?? 'Microphone permission is required for calls.',
+            ),
+          ),
+        );
+      case CallStartFeedback.calleeBusy:
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.message ?? 'Recipient is busy on another call.',
+            ),
           ),
         );
       case CallStartFeedback.busy:
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Already in another call.')),
+          SnackBar(
+            content: Text(result.message ?? 'You are already in another call.'),
+          ),
         );
       case CallStartFeedback.unavailable:
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Calling service is currently unavailable.')),
+          SnackBar(
+            content: Text(
+              result.message ??
+                  'Voice & video calling is currently unavailable on the server.',
+            ),
+          ),
         );
       case CallStartFeedback.failed:
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not start call.')),
+          SnackBar(
+            content: Text(result.message ?? 'Could not start call.'),
+          ),
         );
     }
   }

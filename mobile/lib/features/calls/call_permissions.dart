@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../core/logging/app_logger.dart';
+
 enum CallPermissionOutcome {
   granted,
   denied,
@@ -30,15 +32,19 @@ class CallPermissionResult {
 /// never trigger SecurityExceptions and permanently-denied states prompt the
 /// user cleanly to open Android app settings.
 class CallPermissionService {
-  const CallPermissionService();
+  // ignore: prefer_initializing_formals
+  const CallPermissionService({AppLogger? logger}) : _logger = logger;
+
+  final AppLogger? _logger;
 
   Future<CallPermissionResult> ensureForVoice() async {
     if (defaultTargetPlatform != TargetPlatform.android) {
       return const CallPermissionResult(microphone: CallPermissionOutcome.granted);
     }
     final mic = await _request(Permission.microphone);
-    // Request notification permission best-effort on Android 13+ for the FGS bar.
-    await _request(Permission.notification);
+    // Request notification permission best-effort on Android 13+ for the FGS bar,
+    // only when currently denied (avoid re-prompting on every call start).
+    await _requestNotificationIfDenied();
     return CallPermissionResult(microphone: mic);
   }
 
@@ -51,7 +57,7 @@ class CallPermissionService {
     }
     final mic = await _request(Permission.microphone);
     final cam = await _request(Permission.camera);
-    await _request(Permission.notification);
+    await _requestNotificationIfDenied();
     return CallPermissionResult(microphone: mic, camera: cam);
   }
 
@@ -71,6 +77,21 @@ class CallPermissionService {
 
   Future<bool> openSettings() => openAppSettings();
 
+  Future<void> _requestNotificationIfDenied() async {
+    try {
+      final status = await Permission.notification.status;
+      if (status.isDenied) {
+        await Permission.notification.request();
+      }
+    } catch (error) {
+      _logger?.warn(
+        'call',
+        'permission_check_failed',
+        meta: {'permission': 'notification', 'error': error.toString()},
+      );
+    }
+  }
+
   Future<CallPermissionOutcome> _request(Permission permission) async {
     try {
       final status = await permission.request();
@@ -81,7 +102,12 @@ class CallPermissionService {
         return CallPermissionOutcome.permanentlyDenied;
       }
       return CallPermissionOutcome.denied;
-    } catch (_) {
+    } catch (error) {
+      _logger?.warn(
+        'call',
+        'permission_request_failed',
+        meta: {'permission': permission.toString(), 'error': error.toString()},
+      );
       return CallPermissionOutcome.denied;
     }
   }
